@@ -1,5 +1,6 @@
 # Coze 积分监控 
 油猴脚本 | 修复Coze平台积分统计BUG，实时监控积分，自动统计对话时段收益
+<img width="1245" height="703" alt="image" src="https://github.com/user-attachments/assets/ac04d81b-2921-4c40-bce9-08b424fd87ec" />
 
 ---
 
