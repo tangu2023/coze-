@@ -1,4 +1,4 @@
-# Coze Points Tracker
+# Coze 积分监控 
 油猴脚本 | 修复Coze平台积分统计BUG，实时监控积分，自动统计对话时段收益
 
 ---
