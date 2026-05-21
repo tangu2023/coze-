@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Coze积分监控 自适应结构+积分变动触发版（修复+0记录）
+// @name         Coze积分监控 5秒稳刷+悬浮球拖动贴壁版
 // @namespace    http://tampermonkey.net/
-// @version      13.1
-// @description  修复+0记录问题 | 仅积分变化时刷新 | 自适应结构
+// @version      18.0
+// @description  强制稳定5秒自动刷新对话 | 积分精准读取 | 悬浮球可拖动贴壁半隐藏
 // @match        https://www.coze.cn/*
 // @grant        none
 // ==/UserScript==
@@ -11,306 +11,422 @@
     'use strict';
 
     const STORAGE_KEY = 'coze_points_log';
+    const FLOAT_POS_KEY = 'coze_float_position'; // 存储悬浮球位置
     const CHECK_INTERVAL = 3000;
+    const TALK_REFRESH_INTERVAL = 5000; // 固定5秒对话刷新
     const RECORD_COOLDOWN = 2000;
+    const DOCK_DISTANCE = 30; // 贴壁触发距离
+    const HIDE_WIDTH = 10; // 半隐藏时露出宽度
     let lastPoints = null;
     let floatBall, infoPanel;
     let sendCheckTimer = null;
+    let talkRefreshTimer = null;
+    let isDragging = false;
+    let startX, startY, offsetX, offsetY;
+    let isHover = false; // 鼠标是否悬停在悬浮球上
 
-    // --------------------------
-    // 工具函数
-    // --------------------------
-    function debounce(func, delay) {
-        let timer = null;
-        return function(...args) {
-            if (timer) clearTimeout(timer);
-            timer = setTimeout(() => {
-                func.apply(this, args);
-                timer = null;
-            }, delay);
-        };
+    // 自动消失轻提示
+    function showToast(msg) {
+        let toast = document.createElement('div');
+        toast.innerText = msg;
+        toast.style.cssText = `
+            position:fixed;bottom:20px;left:50%;transform:translateX(-50%);
+            background:#1677ff;color:#fff;padding:8px 16px;border-radius:6px;
+            font-size:14px;z-index:999999;transition:opacity 0.3s;
+        `;
+        document.body.appendChild(toast);
+        setTimeout(() => toast.style.opacity = '0', 1200);
+        setTimeout(() => toast.remove(), 1500);
     }
 
     function formatTime() {
-        let d = new Date();
-        return d.getFullYear() + "-" +
-               String(d.getMonth()+1).padStart(2,'0') + "-" +
-               String(d.getDate()).padStart(2,'0') + " " +
-               String(d.getHours()).padStart(2,'0') + ":" +
-               String(d.getMinutes()).padStart(2,'0') + ":" +
-               String(d.getSeconds()).padStart(2,'0');
+        const d = new Date();
+        return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`;
     }
 
     function getTodayKey() {
-        let d = new Date();
-        return d.getFullYear() + "-" +
-               String(d.getMonth()+1).padStart(2,'0') + "-" +
-               String(d.getDate()).padStart(2,'0');
+        const d = new Date();
+        return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
     }
 
-    // 时分转当天秒数
     function timeToSec(timeStr) {
-        if (!timeStr || !/^\d{2}:\d{2}$/.test(timeStr)) return 0;
+        if (!/^\d{2}:\d{2}$/.test(timeStr)) return 0;
         const [h, m] = timeStr.split(':').map(Number);
         return h * 3600 + m * 60;
     }
 
+    // 精准读取总积分（无错误）
     function getCurrentPoints() {
-        const el = document.querySelector('span.text-sm.text-text-2.font-medium');
-        if (!el) return null;
-        const match = (el.textContent || '').match(/(\d{1,3}(?:,\d{3})+|\d+)/);
-        if (!match) return null;
-        return parseInt(match[1].replace(/,/g, ''), 10);
+        let pointDom = document.querySelector('span.text-sm.text-text-2.font-medium');
+        if (!pointDom) return null;
+        let text = pointDom.textContent.trim();
+        let pureNum = text.replace(/[^0-9]/g, '');
+        if (!pureNum) return null;
+        return parseInt(pureNum, 10);
     }
 
-    // --------------------------
-    // 自适应结构 + 仅积分变化时刷新
-    // --------------------------
-    function appendStatInline() {
-        const headerList = Array.from(document.querySelectorAll('.header-_IluVG'));
-        if (headerList.length === 0) return;
+    // 渲染对话时间旁积分变动（纯渲染，无多余判断）
+    function renderTalkPoints() {
+        const headers = document.querySelectorAll('.header-_IluVG');
+        if (!headers.length) return;
 
-        const timeInfo = [];
-        headerList.forEach(header => {
-            const timeWrap = header.querySelector('.date-time-hWV7Gs > div');
-            if (!timeWrap) return;
-            const timeText = timeWrap.textContent.trim();
-            if (!/^\d{2}:\d{2}$/.test(timeText)) return;
-            timeInfo.push({
-                header,
-                timeWrap,
-                timeText
-            });
+        const timeList = [];
+        headers.forEach(h => {
+            const timeBox = h.querySelector('.date-time-hWV7Gs > div');
+            if (!timeBox) return;
+            const t = timeBox.textContent.trim();
+            if (!/^\d{2}:\d{2}$/.test(t)) return;
+            timeList.push({wrap: timeBox, time: t});
         });
-        if (timeInfo.length === 0) return;
+        if (!timeList.length) return;
+
+        // 清除旧标签
+        document.querySelectorAll('.coze-points-inline-tag').forEach(el => el.remove());
 
         const log = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
         const today = getTodayKey();
-        const todayLogs = log.filter(x => x.date === today);
+        const todayLogs = log.filter(i => i.date === today);
 
-        document.querySelectorAll('.coze-points-inline-tag').forEach(el => el.remove());
+        timeList.forEach((item, idx) => {
+            const sTime = item.time;
+            const eTime = timeList[idx+1]?.time || '23:59';
+            const sSec = timeToSec(sTime);
+            const eSec = timeToSec(eTime);
 
-        timeInfo.forEach((item, idx) => {
-            const startTime = item.timeText;
-            const endTime = timeInfo[idx + 1]?.timeText || null;
-
-            const startSec = timeToSec(startTime);
-            const endSec = endTime ? timeToSec(endTime) : 86400;
-
-            let sum = 0;
-            todayLogs.forEach(logItem => {
-                const logHM = logItem.time.split(' ')[1].substring(0,5);
-                const logSec = timeToSec(logHM);
-                if (logSec >= startSec && logSec < endSec) {
-                    sum += logItem.change;
-                }
+            let total = 0;
+            todayLogs.forEach(l => {
+                const logTime = l.time.split(' ')[1].slice(0,5);
+                const logSec = timeToSec(logTime);
+                if (logSec >= sSec && logSec < eSec) total += l.change;
             });
 
-            const tag = document.createElement('span');
-            tag.className = 'coze-points-inline-tag';
-            tag.style.cssText = `
-                margin-left:6px;
-                font-size:12px;
-                font-weight:bold;
-                white-space:nowrap;
-            `;
-            if (sum > 0) { tag.style.color = '#52c41a'; tag.innerText = `+${sum}`; }
-            else if (sum < 0) { tag.style.color = '#f5222d'; tag.innerText = `${sum}`; }
-            else { tag.style.color = '#999'; tag.innerText = '0'; }
-
-            item.timeWrap.after(tag);
+            const span = document.createElement('span');
+            span.className = 'coze-points-inline-tag';
+            span.style.cssText = 'margin-left:6px;font-size:12px;font-weight:bold;white-space:nowrap;';
+            if (total > 0) {
+                span.style.color = '#52c41a';
+                span.textContent = `+${total}`;
+            } else if (total < 0) {
+                span.style.color = '#f5222d';
+                span.textContent = total;
+            } else {
+                span.style.color = '#999';
+                span.textContent = '0';
+            }
+            item.wrap.after(span);
         });
     }
 
-    // --------------------------
-    // UI 组件
-    // --------------------------
+    // 保存悬浮球位置到本地存储
+    function saveFloatPosition(x, y) {
+        localStorage.setItem(FLOAT_POS_KEY, JSON.stringify({x, y}));
+    }
+
+    // 获取保存的悬浮球位置
+    function getSavedFloatPosition() {
+        const pos = localStorage.getItem(FLOAT_POS_KEY);
+        return pos ? JSON.parse(pos) : {x: window.innerWidth - 70, y: 120}; // 默认位置
+    }
+
+    // 贴壁逻辑
+    function dockToEdge(x, y) {
+        const ballWidth = floatBall.offsetWidth;
+        const ballHeight = floatBall.offsetHeight;
+        const windowWidth = window.innerWidth;
+        const windowHeight = window.innerHeight;
+
+        // 左右贴壁
+        if (x <= DOCK_DISTANCE) {
+            x = 0;
+        } else if (x >= windowWidth - ballWidth - DOCK_DISTANCE) {
+            x = windowWidth - ballWidth;
+        }
+
+        // 上下边界限制（不贴壁，只限制在窗口内）
+        y = Math.max(0, Math.min(y, windowHeight - ballHeight));
+
+        return {x, y};
+    }
+
+    // 半隐藏/展开切换
+    function toggleHideState(isHide) {
+        if (isDragging || isHover) return; // 拖动或悬停时不隐藏
+        
+        const ballWidth = floatBall.offsetWidth;
+        const currentX = parseFloat(floatBall.style.left) || 0;
+        const windowWidth = window.innerWidth;
+
+        if (isHide) {
+            // 半隐藏：只露出一部分
+            if (currentX <= 10) {
+                // 贴左边界
+                floatBall.style.left = `-${ballWidth - HIDE_WIDTH}px`;
+            } else if (currentX >= windowWidth - ballWidth - 10) {
+                // 贴右边界
+                floatBall.style.left = `${windowWidth - HIDE_WIDTH}px`;
+            }
+            floatBall.style.opacity = '0.7';
+        } else {
+            // 展开：完全显示
+            const savedPos = getSavedFloatPosition();
+            floatBall.style.left = `${savedPos.x}px`;
+            floatBall.style.top = `${savedPos.y}px`;
+            floatBall.style.opacity = '1';
+        }
+    }
+
     function createFloatBall() {
         floatBall = document.createElement('div');
         floatBall.innerText = '积分';
+        const savedPos = getSavedFloatPosition();
+        
         floatBall.style.cssText = `
-            position:fixed;top:120px;right:20px;width:50px;height:50px;
-            line-height:50px;text-align:center;background:#1677ff;color:#fff;
-            border-radius:50%;z-index:999998;cursor:pointer;
-            box-shadow:0 2px 10px rgba(0,0,0,0.2);font-size:14px;
+            position:fixed;top:${savedPos.y}px;left:${savedPos.x}px;
+            width:50px;height:50px;line-height:50px;text-align:center;
+            background:#1677ff;color:#fff;border-radius:50%;z-index:999998;
+            cursor:move;box-shadow:0 2px 10px rgba(0,0,0,0.2);font-size:14px;
+            transition:all 0.3s ease;user-select:none;
         `;
         document.body.appendChild(floatBall);
+
+        // 点击切换面板
         floatBall.onclick = () => {
             infoPanel.style.display = infoPanel.style.display === 'none' ? 'block' : 'none';
             renderTodayStat();
+            renderTalkPoints();
         };
+
+        // 鼠标悬停/离开事件
+        floatBall.addEventListener('mouseenter', () => {
+            isHover = true;
+            toggleHideState(false);
+        });
+
+        floatBall.addEventListener('mouseleave', () => {
+            isHover = false;
+            setTimeout(() => {
+                if (!isDragging && !isHover) {
+                    toggleHideState(true);
+                }
+            }, 1000); // 延迟1秒半隐藏
+        });
+
+        // 拖拽事件
+        floatBall.addEventListener('mousedown', (e) => {
+            isDragging = true;
+            floatBall.style.cursor = 'grabbing';
+            floatBall.style.opacity = '0.9';
+            // 记录初始位置和偏移量
+            const rect = floatBall.getBoundingClientRect();
+            startX = e.clientX;
+            startY = e.clientY;
+            offsetX = e.clientX - rect.left;
+            offsetY = e.clientY - rect.top;
+
+            // 阻止文字选中
+            e.preventDefault();
+        });
+
+        // 全局鼠标移动事件
+        document.addEventListener('mousemove', (e) => {
+            if (!isDragging) return;
+            
+            // 计算新位置
+            let newX = e.clientX - offsetX;
+            let newY = e.clientY - offsetY;
+            
+            // 限制在窗口内
+            const ballWidth = floatBall.offsetWidth;
+            const ballHeight = floatBall.offsetHeight;
+            newX = Math.max(0, Math.min(newX, window.innerWidth - ballWidth));
+            newY = Math.max(0, Math.min(newY, window.innerHeight - ballHeight));
+            
+            // 更新位置
+            floatBall.style.left = `${newX}px`;
+            floatBall.style.top = `${newY}px`;
+        });
+
+        // 全局鼠标释放事件
+        document.addEventListener('mouseup', () => {
+            if (!isDragging) return;
+            
+            isDragging = false;
+            floatBall.style.cursor = 'move';
+            
+            // 贴壁处理
+            const currentX = parseFloat(floatBall.style.left) || 0;
+            const currentY = parseFloat(floatBall.style.top) || 0;
+            const dockedPos = dockToEdge(currentX, currentY);
+            
+            // 应用贴壁位置
+            floatBall.style.left = `${dockedPos.x}px`;
+            floatBall.style.top = `${dockedPos.y}px`;
+            
+            // 保存位置
+            saveFloatPosition(dockedPos.x, dockedPos.y);
+            
+            // 自动半隐藏（如果鼠标不在上面）
+            if (!isHover) {
+                setTimeout(() => toggleHideState(true), 1000);
+            } else {
+                floatBall.style.opacity = '1';
+            }
+        });
+
+        // 初始半隐藏
+        setTimeout(() => {
+            if (!isHover && !isDragging) {
+                toggleHideState(true);
+            }
+        }, 3000); // 页面加载3秒后自动半隐藏
     }
 
     function createPanel() {
         infoPanel = document.createElement('div');
-        infoPanel.style.cssText = `
-            position:fixed;top:180px;right:20px;width:320px;background:#fff;
-            border-radius:10px;box-shadow:0 4px 15px rgba(0,0,0,0.1);
-            z-index:999999;padding:16px;display:none;font-size:13px;
-        `;
+        infoPanel.style.cssText = `position:fixed;top:180px;right:20px;width:320px;background:#fff;border-radius:10px;box-shadow:0 4px 15px rgba(0,0,0,0.1);z-index:999999;padding:16px;display:none;font-size:13px;`;
         infoPanel.innerHTML = `
-            <div style="font-weight:bold;text-align:center;margin-bottom:10px;">积分监控（修复版）</div>
+            <div style="font-weight:bold;text-align:center;margin-bottom:10px;">积分监控</div>
             <div>今日日期：<span id="t_date"></span></div>
             <div>当前总积分：<span id="t_now" style="font-size:16px;color:#1677ff">--</span></div>
             <div style="color:red">今日消耗：<span id="t_cost">0</span></div>
             <div style="color:green">今日获得：<span id="t_gain">0</span></div>
-
             <div style="display:flex;gap:8px;margin:10px 0;">
-                <button id="btn_check" style="flex:1;padding:6px;background:#1677ff;color:white;border:none;border-radius:4px;">手动刷新</button>
-                <button id="btn_copy_last" style="flex:1;padding:6px;background:#52c41a;color:white;border:none;border-radius:4px;">复制今日全部记录</button>
+                <button id="btn_check" style="flex:1;padding:6px;background:#1677ff;color:#fff;border:none;border-radius:4px;">手动刷新</button>
+                <button id="btn_copy" style="flex:1;padding:6px;background:#52c41a;color:#fff;border:none;border-radius:4px;">复制今日记录</button>
             </div>
-            <div style="display:flex;gap:8px;margin:0 0 10px 0;">
-                <button id="btn_export" style="flex:1;padding:6px;background:#1677ff;color:white;border:none;border-radius:4px;">导出记录</button>
-                <button id="btn_close" style="flex:1;padding:6px;background:#999;color:white;border:none;border-radius:4px;">关闭</button>
+            <div style="display:flex;gap:8px;margin-bottom:10px;">
+                <button id="btn_export" style="flex:1;padding:6px;background:#1677ff;color:#fff;border:none;border-radius:4px;">导出记录</button>
+                <button id="btn_close" style="flex:1;padding:6px;background:#999;color:#fff;border:none;border-radius:4px;">关闭</button>
             </div>
-
             <div style="font-weight:bold;margin:5px 0">最近记录</div>
             <div id="log_area" style="max-height:180px;overflow-y:auto;font-size:12px;"></div>
         `;
         document.body.appendChild(infoPanel);
 
-        document.getElementById('btn_close').onclick = () => { infoPanel.style.display = 'none'; };
-        document.getElementById('btn_check').onclick = checkPoints;
+        document.getElementById('btn_close').onclick = () => infoPanel.style.display = 'none';
+        // 手动刷新强制双刷新
+        document.getElementById('btn_check').onclick = function(){
+            checkPoints();
+            setTimeout(renderTalkPoints, 150);
+            showToast('已刷新积分与对话显示');
+        };
         document.getElementById('btn_export').onclick = exportLog;
-        document.getElementById('btn_copy_last').onclick = copyAllTodayRecord;
+        document.getElementById('btn_copy').onclick = copyAllTodayRecord;
     }
 
-    // --------------------------
-    // 日志与统计
-    // --------------------------
     function copyAllTodayRecord() {
-        let log = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
-        let today = getTodayKey();
-        let todayList = log.filter(x => x.date === today);
-        if (todayList.length === 0) return alert('暂无今日记录可复制');
-
-        let copyText = todayList.map(x => {
-            let changeText = x.change >= 0 ? '+' + x.change : x.change;
-            return `${x.time} | 积分:${x.points} | 变动:${changeText}`;
-        }).join('\n');
-
-        navigator.clipboard.writeText(copyText).then(() => {
-            alert('✅ 已复制今日全部记录');
-        }).catch(() => {
-            let ta = document.createElement('textarea');
-            ta.value = copyText; document.body.appendChild(ta);
-            ta.select(); document.execCommand('copy'); ta.remove();
-            alert('✅ 已复制今日全部记录');
-        });
+        const log = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+        const today = getTodayKey();
+        const list = log.filter(x => x.date === today);
+        if(!list.length) return showToast('暂无今日记录');
+        const text = list.map(i=>`${i.time} | 积分:${i.points} | 变动:${i.change>=0?`+${i.change}`:i.change}`).join('\n');
+        navigator.clipboard.writeText(text).then(()=>showToast('复制成功')).catch(()=>showToast('复制失败'));
     }
 
     function saveLog(p, c) {
-        // 🔥 修复：只记录变化不为0的情况
-        if (c === 0) return;
-
-        let log = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
-        if (log.length) {
+        if(c === 0) return;
+        const log = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+        if(log.length){
             const last = log[0];
-            const now = new Date().getTime();
-            if (last.points === p && now - new Date(last.time).getTime() < RECORD_COOLDOWN) return;
+            if(last.points === p && Date.now() - new Date(last.time).getTime() < RECORD_COOLDOWN) return;
         }
-        log.unshift({ time: formatTime(), date: getTodayKey(), points: p, change: c });
-        if (log.length > 200) log.pop();
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(log));
+        log.unshift({time:formatTime(),date:getTodayKey(),points:p,change:c});
+        if(log.length>200) log.pop();
+        localStorage.setItem(STORAGE_KEY,JSON.stringify(log));
     }
 
     function renderTodayStat() {
-        let log = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
-        let today = getTodayKey();
-        let cost = 0, gain = 0;
-        let todayList = log.filter(x => x.date === today);
-
-        todayList.forEach(x => {
-            if (x.change < 0) cost += Math.abs(x.change);
-            if (x.change > 0) gain += x.change;
+        const log = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+        const today = getTodayKey();
+        let cost=0,gain=0;
+        const todayList = log.filter(x=>x.date===today);
+        todayList.forEach(i=>{
+            if(i.change<0) cost+=Math.abs(i.change);
+            if(i.change>0) gain+=i.change;
         });
-
         document.getElementById('t_date').innerText = today;
-        document.getElementById('t_now').innerText = lastPoints || '--';
+        document.getElementById('t_now').innerText = lastPoints||'--';
         document.getElementById('t_cost').innerText = cost;
         document.getElementById('t_gain').innerText = gain;
-
-        let html = '';
-        todayList.slice(0,15).forEach(x => {
-            let cc = x.change >=0 ? '+'+x.change : x.change;
-            html += `<div style="padding:3px 0;border-bottom:1px solid #f0f0f0;">${x.time} | 积分:${x.points} | 变动:${cc}</div>`;
+        let html='';
+        todayList.slice(0,15).forEach(i=>{
+            const cc = i.change>=0?`+${i.change}`:i.change;
+            html += `<div style="padding:3px 0;border-bottom:1px solid #f0f0f0;">${i.time} | 积分:${i.points} | 变动:${cc}</div>`;
         });
         document.getElementById('log_area').innerHTML = html;
     }
 
-    // --------------------------
-    // 🔥 修复：积分变化判断逻辑
-    // --------------------------
+    // 积分检测逻辑
     function checkPoints() {
-        let curr = getCurrentPoints();
-        if (!curr) return;
-
-        // 初始化时，强制对比本地日志里的最新值，而不是只赋值
-        if (lastPoints === null) {
-            const log = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
-            if (log.length > 0) {
-                lastPoints = log[0].points;
-            } else {
-                lastPoints = curr;
-            }
+        const curr = getCurrentPoints();
+        if(!curr) return;
+        if(lastPoints === null){
+            const log = JSON.parse(localStorage.getItem(STORAGE_KEY)||'[]');
+            lastPoints = log.length ? log[0].points : curr;
             renderTodayStat();
-            appendStatInline();
             return;
         }
-
-        // 只有积分变化了才处理
-        if (curr !== lastPoints) {
-            const change = curr - lastPoints;
-            saveLog(curr, change);
+        if(curr !== lastPoints){
+            let diff = curr - lastPoints;
+            saveLog(curr, diff);
             lastPoints = curr;
             renderTodayStat();
-            appendStatInline();
-        } else {
-            // 🔥 修复：积分没变化也刷新面板，保证显示当前真实积分
-            document.getElementById('t_now').innerText = curr;
+        }else{
+            let nowDom = document.getElementById('t_now');
+            if(nowDom) nowDom.innerText = curr;
         }
     }
 
     function exportLog() {
-        let log = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
-        let today = getTodayKey();
-        let data = log.filter(x => x.date === today);
-        let blob = new Blob([JSON.stringify(data,null,2)], {type:'application/json'});
-        let a = document.createElement('a');
+        const log = JSON.parse(localStorage.getItem(STORAGE_KEY)||'[]');
+        const today = getTodayKey();
+        const data = log.filter(x=>x.date===today);
+        const blob = new Blob([JSON.stringify(data,null,2)],{type:'application/json'});
+        const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
-        a.download = `Coze积分记录_${today}_${Date.now()}.json`;
-        document.body.appendChild(a); a.click(); a.remove();
+        a.download = `Coze积分记录_${getTodayKey()}.json`;
+        document.body.appendChild(a);a.click();a.remove();
+        showToast('记录导出完成');
     }
 
-    // --------------------------
-    // 监听发送按钮
-    // --------------------------
     function watchSend() {
-        document.addEventListener('click', e => {
-            let btn = e.target.closest('button');
-            if (!btn) return;
-            let t = btn.innerText.toLowerCase();
-            if (t.includes('发送') || t.includes('提交')) {
-                if (sendCheckTimer) clearTimeout(sendCheckTimer);
-                sendCheckTimer = setTimeout(() => checkPoints(), 2000);
+        document.addEventListener('click',e=>{
+            const btn = e.target.closest('button');
+            if(!btn) return;
+            const txt = btn.innerText.toLowerCase();
+            if(txt.includes('发送')||txt.includes('提交')){
+                clearTimeout(sendCheckTimer);
+                sendCheckTimer = setTimeout(checkPoints,2000);
             }
         });
     }
 
-    // --------------------------
     // 初始化
-    // --------------------------
     function init() {
         createFloatBall();
         createPanel();
-        setTimeout(checkPoints, 1000);
-        setInterval(checkPoints, CHECK_INTERVAL);
         watchSend();
 
-        document.addEventListener('visibilitychange', () => {
-            if (!document.hidden) checkPoints();
+        // 初始加载
+        setTimeout(checkPoints, 1500);
+        setTimeout(renderTalkPoints, 2000);
+
+        // 3秒积分检测定时器
+        setInterval(checkPoints, CHECK_INTERVAL);
+
+        // ========== 核心：强制稳定5秒对话自动刷新（独立定时器，永不中断） ==========
+        clearInterval(talkRefreshTimer);
+        talkRefreshTimer = setInterval(function(){
+            renderTalkPoints();
+        }, TALK_REFRESH_INTERVAL);
+
+        // 切回页面立即刷新
+        document.addEventListener('visibilitychange',()=>{
+            if(!document.hidden){
+                checkPoints();
+                setTimeout(renderTalkPoints,100);
+            }
         });
     }
-
     init();
 })();
